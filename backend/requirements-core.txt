@@ -11,3 +11,4 @@ duckduckgo-search>=6.0.0
 ddgs
 requests>=2.32.0
 beautifulsoup4>=4.12.0
+urllib3>=2.2,<3

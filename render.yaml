@@ -14,5 +14,8 @@ services:
         value: "1"
       - key: CHEF_SERVICE_TOKEN
         generateValue: true
+      # Set to "1" once the web Worker sends X-Chef-Visitor, before removing the password.
+      - key: CHEF_REQUIRE_VISITOR
+        value: "0"
       - key: OPENROUTER_API_KEY
         sync: false
