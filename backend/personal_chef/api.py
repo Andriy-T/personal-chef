@@ -25,11 +25,13 @@ from .demo_status import demo_status
 from .providers import (DEFAULT_OPENAI_MODEL, DEFAULT_ROUTER_MODEL, DEMO_SESSION_TURNS,
                         MAX_INPUT_CHARS, DemoBudget, EmptyResponseError,
                         ModelSettings, public_error, record_failure, error_kind)
+from .visitors import VISITOR_HEADER, VisitorLimits
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 COOKIE = "chef_session"
 SESSION_TTL = 3600
 MAX_SESSIONS = 128
+MAX_VISITOR_SESSIONS = 5
 MAX_STREAM_SECONDS = 180
 app = FastAPI(title="Personal Chef agent service", docs_url=None, redoc_url=None)
 
@@ -52,6 +54,7 @@ class ChatRequest(BaseModel):
 class Session:
     touched: float = field(default_factory=time.monotonic)
     turns: int = 0
+    visitor: str | None = None
     agent: object | None = None
     settings: ModelSettings | None = None
     thread_id: str = field(default_factory=lambda: uuid4().hex)
@@ -64,6 +67,7 @@ sessions: dict[str, Session] = {}
 registry_lock = threading.Lock()
 workers = threading.BoundedSemaphore(4)
 budget = DemoBudget()
+visitors = VisitorLimits(DEMO_SESSION_TURNS)
 
 
 @app.middleware("http")
@@ -91,7 +95,24 @@ async def validation_error(request, error):
     return JSONResponse({"detail": "Revisa el mensaje, las raciones y la configuración."}, status_code=422)
 
 
-def get_session(request):
+def get_visitor(request):
+    visitor = visitors.identify(request.headers.get(VISITOR_HEADER))
+    if visitor is None and os.environ.get("CHEF_REQUIRE_VISITOR") == "1":
+        # Fail closed: without it, deleting the cookie would restart the demo limit.
+        raise HTTPException(503, "El servicio no está bien configurado. Inténtalo más tarde.")
+    return visitor
+
+
+def find_session(request):
+    """Look up a session without creating one, so page loads cannot fill the registry."""
+    with registry_lock:
+        session = sessions.get(request.cookies.get(COOKIE))
+        if session:
+            session.touched = time.monotonic()
+        return session
+
+
+def get_session(request, visitor=None):
     token = request.cookies.get(COOKIE)
     with registry_lock:
         now = time.monotonic()
@@ -99,10 +120,15 @@ def get_session(request):
             if now - value.touched > SESSION_TTL and not value.lock.locked():
                 del sessions[key]
         if token not in sessions:
+            own = [k for k, v in sessions.items() if visitor and v.visitor == visitor]
+            if len(own) >= MAX_VISITOR_SESSIONS:
+                idle = [k for k in own if not sessions[k].lock.locked()]
+                if idle:
+                    del sessions[min(idle, key=lambda k: sessions[k].touched)]
             if len(sessions) >= MAX_SESSIONS:
                 raise HTTPException(503, "La cocina está ocupada. Inténtalo más tarde.")
             token = secrets.token_urlsafe(32)
-            sessions[token] = Session()
+            sessions[token] = Session(visitor=visitor)
         session = sessions[token]
         session.touched = now
         return token, session
@@ -132,20 +158,27 @@ def cookie_on(response, token):
 
 @app.get("/api/health")
 def health(request: Request):
-    token, session = get_session(request)
+    visitor = get_visitor(request)
+    session = find_session(request)
     status = demo_status.check()
     local_limit = budget.availability()
-    if session.turns >= DEMO_SESSION_TURNS:
+    if visitors.exhausted(visitor):
+        local_limit = "Has alcanzado el límite de consultas de hoy. Se renueva a medianoche UTC."
+    elif session and session.turns >= DEMO_SESSION_TURNS:
         local_limit = "Has alcanzado el límite de consultas de esta demo."
     if local_limit:
         status = {"available": False, "message": local_limit}
-    return cookie_on(JSONResponse({"status": "ok", "storage": "ephemeral",
-                                   "demo_available": status["available"], "demo_message": status["message"]}), token)
+    response = JSONResponse({"status": "ok", "storage": "ephemeral",
+                             "demo_available": status["available"], "demo_message": status["message"]})
+    return cookie_on(response, request.cookies[COOKIE]) if session else response
 
 
 @app.post("/api/reset")
 def reset(request: Request):
-    token, session = get_session(request)
+    visitor = get_visitor(request)
+    session = find_session(request)
+    if session is None:
+        return JSONResponse({"ok": True, "demo_turns_used": visitors.used(visitor)})
     if not session.lock.acquire(blocking=False):
         raise HTTPException(409, "Espera a que termine la respuesta.")
     try:
@@ -154,7 +187,8 @@ def reset(request: Request):
         session.thread_id = uuid4().hex
     finally:
         session.lock.release()
-    return cookie_on(JSONResponse({"ok": True, "demo_turns_used": session.turns}), token)
+    return cookie_on(JSONResponse({"ok": True, "demo_turns_used": max(session.turns, visitors.used(visitor))}),
+                     request.cookies[COOKIE])
 
 
 class CancelledTurn(RuntimeError):
@@ -175,7 +209,8 @@ class CancellationCallback(BaseCallbackHandler):
 @app.post("/api/chat")
 def chat(body: ChatRequest, request: Request):
     settings = settings_for(body.access)
-    token, session = get_session(request)
+    visitor = get_visitor(request)
+    token, session = get_session(request, visitor)
     if not session.lock.acquire(blocking=False):
         raise HTTPException(409, "Ya hay una respuesta en curso.")
     if not workers.acquire(blocking=False):
@@ -189,6 +224,12 @@ def chat(body: ChatRequest, request: Request):
         workers.release()
         session.lock.release()
         raise HTTPException(422, "La receta editada no pertenece a esta conversación.")
+    refused = visitors.start(visitor, settings.demo)
+    if refused:
+        workers.release()
+        session.lock.release()
+        raise HTTPException(429, "Ya tienes otras respuestas en curso. Espera a que terminen." if refused == "busy"
+                            else "Has alcanzado el límite de consultas de hoy. Puedes usar tu propia clave.")
     if settings.demo:
         session.turns += 1  # Failed attempts count; reset/provider changes do not clear it.
     events = queue.Queue(maxsize=256)
@@ -236,7 +277,7 @@ def chat(body: ChatRequest, request: Request):
                 session.recipe = artifact
                 session.issued_sources.add(frozenset(s["url"] for s in artifact["sources"]))
                 put({"type": "recipe", "recipe": artifact})
-            put({"type": "done", "demo_turns_used": session.turns})
+            put({"type": "done", "demo_turns_used": max(session.turns, visitors.used(visitor))})
         except CancelledTurn:
             session.agent, session.recipe = None, None
         except Exception as error:
@@ -254,6 +295,7 @@ def chat(body: ChatRequest, request: Request):
                 pass
         finally:
             session.touched = time.monotonic()
+            visitors.finish(visitor)
             workers.release()
             session.lock.release()
             try:

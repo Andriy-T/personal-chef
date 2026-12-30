@@ -115,6 +115,28 @@ Never commit real secrets. Environment variables take precedence over Streamlit
 secrets. Next.js/Vercel is planned, not deployed by this delivery. Before public
 rollout, review URL fetching boundaries and use durable quotas for multiple instances.
 
+### API access limits (`backend/`)
+
+The API reads only public web pages: `safe_fetch.py` checks every resolved address
+and redirect, connects to the checked address and caps size and time.
+
+Demo turns are counted per visitor and UTC day, so deleting the session cookie does
+not restart them. The web Worker must identify the visitor on every API request,
+always overwriting any value sent by the browser (`headers` are the ones it already
+sends to the API, including the service token):
+
+```js
+headers.set("X-Chef-Visitor", request.headers.get("CF-Connecting-IP") ?? "");
+```
+
+The API keeps only a keyed hash of the address, in memory. Deploy the Worker change
+first, then set `CHEF_REQUIRE_VISITOR=1` on the API: requests without a visitor are
+then refused. While it is `0`, those requests fall back to the cookie-only limit, so
+do not remove the preview password yet. Visitors sharing one address share its limit.
+Counts reset when the API restarts.
+
+API tests also need `pip install -r backend/requirements.txt`.
+
 ## References
 
 - [OpenRouter integration](https://openrouter.ai/blog/tutorials/langchain-chatopenrouter-setup/)

@@ -3,10 +3,11 @@
 
 import re
 import json
-import requests
 from bs4 import BeautifulSoup
 from langchain.tools import tool
 from langchain_community.tools import DuckDuckGoSearchResults
+
+from .safe_fetch import BlockedURL, fetch_public_page
 
 _duckduckgo = DuckDuckGoSearchResults(output_format="list", num_results=5)
 
@@ -42,7 +43,7 @@ def is_complete_recipe(text: str) -> bool:
     return bool(ingredient and method)
 
 
-def extract_recipe_text(html: str) -> str:
+def extract_recipe_text(html: str | bytes) -> str:
     """Prefer publisher recipe metadata; fallback to the main article text."""
     soup = BeautifulSoup(html, "html.parser")
 
@@ -129,15 +130,16 @@ def fetch_page(url: str) -> str:
     last_exc = None
     for attempt in range(1, _MAX_RETRIES + 1):
         try:
-            resp = requests.get(url, headers=_HEADERS, timeout=10)
-            resp.raise_for_status()
+            html = fetch_public_page(url, headers=_HEADERS)
             break
+        except BlockedURL:
+            return "Blocked URL: only public web pages can be read. Try another search result."
         except Exception as exc:
             last_exc = exc
             if attempt == _MAX_RETRIES:
                 return f"Error fetching page after {_MAX_RETRIES} attempts: {last_exc}"
 
-    text = extract_recipe_text(resp.text)
+    text = extract_recipe_text(html)
     if not is_complete_recipe(text):
         return ("Discarded recipe source: this page does not provide a complete ingredient "
                 "list and preparation instructions in the extracted content. Try another "
